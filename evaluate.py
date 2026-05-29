@@ -1,12 +1,18 @@
 import argparse
+import os
+
 import tqdm
 
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch.cuda.amp import autocast
 
 from data.dataset import semantic_dataset
 from data.const import NUM_CLASSES
 from evaluation.iou import get_batch_iou
 from model import get_model
+from model.rsv import compute_warped_bounds_np, make_orig_to_warp_grid
 
 
 def onehot_encoding(logits, dim=1):
@@ -16,25 +22,18 @@ def onehot_encoding(logits, dim=1):
     return one_hot
 
 
-def eval_iou(model, val_loader):
-    model.eval()
-    total_intersects = 0
-    total_union = 0
-    with torch.no_grad():
-        for imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_gt, instance_gt, direction_gt in tqdm.tqdm(val_loader):
-
-            semantic, embedding, direction = model(imgs.cuda(), trans.cuda(), rots.cuda(), intrins.cuda(),
-                                                post_trans.cuda(), post_rots.cuda(), lidar_data.cuda(),
-                                                lidar_mask.cuda(), car_trans.cuda(), yaw_pitch_roll.cuda())
-
-            semantic_gt = semantic_gt.cuda().float()
-            intersects, union = get_batch_iou(onehot_encoding(semantic), semantic_gt)
-            total_intersects += intersects
-            total_union += union
-    return total_intersects / (total_union + 1e-7)
+def build_rsv_cfg(args):
+    return {
+        'enable': True,
+        'profile': args.rsv_profile,
+        'smax': args.rsv_smax,
+        'beta': args.rsv_beta,
+        'rfar': args.rsv_rfar,
+        'eps': 1e-6,
+    }
 
 
-def main(args):
+def build_data_conf(args):
     data_conf = {
         'num_channels': NUM_CLASSES + 1,
         'image_size': args.image_size,
@@ -45,16 +44,163 @@ def main(args):
         'thickness': args.thickness,
         'angle_class': args.angle_class,
     }
+    if args.rsv:
+        data_conf['rsv'] = build_rsv_cfg(args)
+        data_conf['rsv_xbound'], data_conf['rsv_ybound'] = compute_warped_bounds_np(
+            args.xbound, args.ybound, data_conf['rsv']
+        )
+    return data_conf
 
-    train_loader, val_loader = semantic_dataset(args.version, args.dataroot, data_conf, args.bsz, args.nworkers)
+
+def unpack_batch(batch):
+    if len(batch) == 13:
+        imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_gt, instance_gt, direction_gt = batch
+        semantic_gt_orig = None
+    elif len(batch) == 14:
+        imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_gt, instance_gt, direction_gt, semantic_gt_orig = batch
+    else:
+        raise ValueError(f'Unexpected batch size: {len(batch)}')
+    return imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_gt, instance_gt, direction_gt, semantic_gt_orig
+
+
+def is_distributed():
+    return dist.is_available() and dist.is_initialized()
+
+
+def unwrap_model(model):
+    return model.module if hasattr(model, 'module') else model
+
+
+def init_distributed_mode(args):
+    args.local_rank = int(os.environ.get('LOCAL_RANK', args.local_rank))
+    args.world_size = int(os.environ.get('WORLD_SIZE', '1'))
+    args.distributed = args.world_size > 1
+
+    if not args.distributed:
+        args.rank = 0
+        return torch.device('cuda')
+
+    torch.cuda.set_device(args.local_rank)
+    dist.init_process_group(backend='nccl', init_method='env://')
+    args.rank = dist.get_rank()
+    return torch.device('cuda', args.local_rank)
+
+
+def cleanup_distributed():
+    if is_distributed():
+        dist.barrier()
+        dist.destroy_process_group()
+
+
+def eval_iou(model, val_loader, device=None, amp=False, reduce_across_processes=True):
+    model.eval()
+    base_model = unwrap_model(model)
+    total_intersects = None
+    total_union = None
+    grid_cache = {}
+    printed_shapes = False
+    autocast_enabled = amp and device is not None and device.type == 'cuda'
+
+    with torch.no_grad():
+        for batch in tqdm.tqdm(val_loader, disable=is_distributed() and dist.get_rank() != 0):
+            imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_gt, instance_gt, direction_gt, semantic_gt_orig = unpack_batch(batch)
+
+            imgs = imgs.to(device, non_blocking=True)
+            trans = trans.to(device, non_blocking=True)
+            rots = rots.to(device, non_blocking=True)
+            intrins = intrins.to(device, non_blocking=True)
+            post_trans = post_trans.to(device, non_blocking=True)
+            post_rots = post_rots.to(device, non_blocking=True)
+            lidar_data = lidar_data.to(device, non_blocking=True)
+            lidar_mask = lidar_mask.to(device, non_blocking=True)
+            car_trans = car_trans.to(device, non_blocking=True)
+            yaw_pitch_roll = yaw_pitch_roll.to(device, non_blocking=True)
+
+            with autocast(enabled=autocast_enabled):
+                semantic, embedding, direction = model(
+                    imgs, trans, rots, intrins, post_trans, post_rots,
+                    lidar_data, lidar_mask, car_trans, yaw_pitch_roll,
+                )
+
+            if getattr(base_model, 'rsv_enabled', False):
+                if semantic_gt_orig is None:
+                    raise ValueError('RSV evaluation requires original-grid semantic ground truth.')
+                batch_size = semantic.shape[0]
+                if batch_size not in grid_cache:
+                    grid_cache[batch_size] = make_orig_to_warp_grid(
+                        val_loader.dataset.orig_xbound,
+                        val_loader.dataset.orig_ybound,
+                        val_loader.dataset.rsv_xbound,
+                        val_loader.dataset.rsv_ybound,
+                        val_loader.dataset.rsv_cfg,
+                        device=semantic.device,
+                        dtype=semantic.dtype,
+                        batch_size=batch_size,
+                    )
+                semantic = F.grid_sample(semantic, grid_cache[batch_size], mode='bilinear', padding_mode='zeros', align_corners=False)
+                semantic_gt = semantic_gt_orig.to(device, non_blocking=True).float()
+                if not printed_shapes and (not is_distributed() or dist.get_rank() == 0):
+                    print(f'RSV eval shapes: semantic_orig={tuple(semantic.shape)} semantic_gt_orig={tuple(semantic_gt.shape)}')
+                    printed_shapes = True
+            else:
+                semantic_gt = semantic_gt.to(device, non_blocking=True).float()
+
+            intersects, union = get_batch_iou(onehot_encoding(semantic), semantic_gt)
+            intersects = intersects.to(device)
+            union = union.to(device)
+
+            if reduce_across_processes and is_distributed():
+                dist.all_reduce(intersects, op=dist.ReduceOp.SUM)
+                dist.all_reduce(union, op=dist.ReduceOp.SUM)
+
+            if total_intersects is None:
+                total_intersects = intersects
+                total_union = union
+            else:
+                total_intersects += intersects
+                total_union += union
+
+    if total_intersects is None:
+        total_intersects = torch.zeros(NUM_CLASSES + 1, device=device)
+        total_union = torch.zeros(NUM_CLASSES + 1, device=device)
+    return (total_intersects / (total_union + 1e-7)).cpu()
+
+
+def main(args):
+    device = init_distributed_mode(args)
+
+    if args.rsv:
+        if args.model not in ('HDMapNet_lidar', 'HDMapNet_lidar_rsv') and args.rank == 0:
+            print(f'RSV semantic-only evaluation: overriding model {args.model} -> HDMapNet_lidar_rsv.')
+        args.instance_seg = False
+        args.direction_pred = False
+        args.model = 'HDMapNet_lidar_rsv'
+
+    data_conf = build_data_conf(args)
+    _, val_loader = semantic_dataset(
+        args.version,
+        args.dataroot,
+        data_conf,
+        args.bsz,
+        args.nworkers,
+        distributed_val=args.distributed,
+    )
+
     model = get_model(args.model, data_conf, args.instance_seg, args.embedding_dim, args.direction_pred, args.angle_class)
-    model.load_state_dict(torch.load(args.modelf), strict=False)
-    model.cuda()
-    print(eval_iou(model, val_loader))
+    state_dict = torch.load(args.modelf, map_location=device)
+    model.load_state_dict(state_dict, strict=False)
+    model.to(device)
+    iou = eval_iou(model, val_loader, device=device, amp=args.amp, reduce_across_processes=args.distributed)
+    if args.rank == 0:
+        print(iou)
+
+    cleanup_distributed()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--local_rank', type=int, default=-1)
+
     # logging config
     parser.add_argument("--logdir", type=str, default='./runs')
 
@@ -64,6 +210,12 @@ if __name__ == '__main__':
 
     # model config
     parser.add_argument("--model", type=str, default='HDMapNet_cam')
+    parser.add_argument("--rsv", action='store_true')
+    parser.add_argument("--rsv_profile", type=str, default='exp', choices=['exp', 'linear'])
+    parser.add_argument("--rsv_smax", type=float, default=2.0)
+    parser.add_argument("--rsv_beta", type=float, default=1.5)
+    parser.add_argument("--rsv_rfar", type=float, default=50.0)
+    parser.add_argument('--amp', action='store_true')
 
     # training config
     parser.add_argument("--nepochs", type=int, default=30)

@@ -2,6 +2,7 @@ import os
 import numpy as np
 
 import torch
+from torch.utils.data.distributed import DistributedSampler
 from PIL import Image
 from pyquaternion import Quaternion
 from nuscenes import NuScenes
@@ -14,6 +15,7 @@ from .vector_map import VectorizedLocalMap
 from .lidar import get_lidar_data
 from .image import normalize_img, img_transform
 from .utils import label_onehot_encoding
+from model.rsv import rsv_inverse_warp_xy_torch
 from model.voxel import pad_or_trim_to_np
 
 
@@ -26,8 +28,23 @@ class HDMapNetDataset(Dataset):
         canvas_w = int(patch_w / data_conf['xbound'][2])
         self.is_train = is_train
         self.data_conf = data_conf
+        self.orig_xbound = data_conf['xbound']
+        self.orig_ybound = data_conf['ybound']
         self.patch_size = (patch_h, patch_w)
         self.canvas_size = (canvas_h, canvas_w)
+        self.rsv_cfg = data_conf.get('rsv', {'enable': False})
+        self.rsv_enabled = bool(self.rsv_cfg.get('enable', False))
+        self.rsv_xbound = data_conf.get('rsv_xbound')
+        self.rsv_ybound = data_conf.get('rsv_ybound')
+        self.rsv_canvas_size = None
+        self.rsv_nn_y = None
+        self.rsv_nn_x = None
+        if self.rsv_enabled:
+            self.rsv_canvas_size = (
+                int(round((self.rsv_ybound[1] - self.rsv_ybound[0]) / self.rsv_ybound[2])),
+                int(round((self.rsv_xbound[1] - self.rsv_xbound[0]) / self.rsv_xbound[2])),
+            )
+            self.rsv_nn_y, self.rsv_nn_x = self.build_rsv_nearest_lookup()
         self.nusc = NuScenes(version=version, dataroot=dataroot, verbose=False)
         self.vector_map = VectorizedLocalMap(dataroot, patch_size=self.patch_size, canvas_size=self.canvas_size)
         self.scenes = self.get_scenes(version, is_train)
@@ -145,6 +162,22 @@ class HDMapNetDataset(Dataset):
         vectors = self.vector_map.gen_vectorized_samples(location, ego_pose['translation'], ego_pose['rotation'])
         return vectors
 
+    def build_rsv_nearest_lookup(self):
+        u_centers = self.rsv_xbound[0] + (torch.arange(self.rsv_canvas_size[1], dtype=torch.float32) + 0.5) * self.rsv_xbound[2]
+        v_centers = self.rsv_ybound[0] + (torch.arange(self.rsv_canvas_size[0], dtype=torch.float32) + 0.5) * self.rsv_ybound[2]
+        vv, uu = torch.meshgrid(v_centers, u_centers)
+        uv = torch.stack([uu, vv], dim=-1).reshape(-1, 2)
+        xy = rsv_inverse_warp_xy_torch(uv, self.rsv_cfg)
+
+        x_idx = torch.round((xy[:, 0] - self.orig_xbound[0]) / self.orig_xbound[2] - 0.5).long()
+        y_idx = torch.round((xy[:, 1] - self.orig_ybound[0]) / self.orig_ybound[2] - 0.5).long()
+        x_idx = x_idx.clamp(0, self.canvas_size[1] - 1)
+        y_idx = y_idx.clamp(0, self.canvas_size[0] - 1)
+        return y_idx.view(self.rsv_canvas_size), x_idx.view(self.rsv_canvas_size)
+
+    def warp_semantic_mask_to_rsv(self, semantic_masks):
+        return semantic_masks[:, self.rsv_nn_y, self.rsv_nn_x]
+
     def __getitem__(self, idx):
         rec = self.samples[idx]
         imgs, trans, rots, intrins, post_trans, post_rots = self.get_imgs(rec)
@@ -179,15 +212,50 @@ class HDMapNetSemanticDataset(HDMapNetDataset):
         lidar_data, lidar_mask = self.get_lidar(rec)
         car_trans, yaw_pitch_roll = self.get_ego_pose(rec)
         semantic_masks, instance_masks, _, _, direction_masks = self.get_semantic_map(rec)
+        if self.rsv_enabled:
+            semantic_masks_warp = self.warp_semantic_mask_to_rsv(semantic_masks)
+            return imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_masks_warp, instance_masks, direction_masks, semantic_masks
         return imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_masks, instance_masks, direction_masks
 
 
-def semantic_dataset(version, dataroot, data_conf, bsz, nworkers):
+def semantic_dataset(
+    version,
+    dataroot,
+    data_conf,
+    bsz,
+    nworkers,
+    train_sampler=None,
+    val_sampler=None,
+    distributed_train=False,
+    distributed_val=False,
+):
     train_dataset = HDMapNetSemanticDataset(version, dataroot, data_conf, is_train=True)
     val_dataset = HDMapNetSemanticDataset(version, dataroot, data_conf, is_train=False)
 
-    train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=bsz, shuffle=True, num_workers=nworkers, drop_last=True)
-    val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=bsz, shuffle=False, num_workers=nworkers)
+    if distributed_train and train_sampler is None:
+        train_sampler = DistributedSampler(train_dataset, shuffle=True)
+    if distributed_val and val_sampler is None:
+        val_sampler = DistributedSampler(val_dataset, shuffle=False)
+
+    train_loader = torch.utils.data.DataLoader(
+        train_dataset,
+        batch_size=bsz,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        num_workers=nworkers,
+        drop_last=True,
+        pin_memory=True,
+        persistent_workers=nworkers > 0,
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_dataset,
+        batch_size=bsz,
+        shuffle=False,
+        sampler=val_sampler,
+        num_workers=nworkers,
+        pin_memory=True,
+        persistent_workers=nworkers > 0,
+    )
     return train_loader, val_loader
 
 
@@ -203,4 +271,3 @@ if __name__ == '__main__':
     dataset = HDMapNetSemanticDataset(version='v1.0-mini', dataroot='dataset/nuScenes', data_conf=data_conf, is_train=False)
     for idx in range(dataset.__len__()):
         imgs, trans, rots, intrins, post_trans, post_rots, lidar_data, lidar_mask, car_trans, yaw_pitch_roll, semantic_masks, instance_masks, direction_mask = dataset.__getitem__(idx)
-

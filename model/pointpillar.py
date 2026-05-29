@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch_scatter
 
+from .rsv import rsv_warp_xyz_torch
 from .voxel import points_to_voxels
 
 
@@ -42,11 +43,16 @@ class PointNet(nn.Module):
 
 
 class PointPillar(nn.Module):
-  def __init__(self, C, xbound, ybound, zbound, embedded_dim=16, direction_dim=37):
+  def __init__(self, C, xbound, ybound, zbound, embedded_dim=16, direction_dim=37,
+               rsv_cfg=None, rsv_xbound=None, rsv_ybound=None):
     super(PointPillar, self).__init__()
     self.xbound = xbound
     self.ybound = ybound
     self.zbound = zbound
+    self.rsv_cfg = rsv_cfg or {'enable': False}
+    self.rsv_enabled = bool(self.rsv_cfg.get('enable', False))
+    self.rsv_xbound = rsv_xbound
+    self.rsv_ybound = rsv_ybound
     self.embedded_dim = embedded_dim
     self.pn = PointNet(15, 64)
     self.block1 = PillarBlock(64, dims=64, num_layers=2, stride=1)
@@ -97,19 +103,29 @@ class PointPillar(nn.Module):
       nn.Conv2d(128, direction_dim, 1),
     )
 
-  def forward(self, points, points_mask,
-    x, rots, trans, intrins, post_rots, post_trans, translation, yaw_pitch_roll):
+  def forward(self, x, trans, rots, intrins, post_trans, post_rots,
+              points, points_mask, translation, yaw_pitch_roll):
     points_xyz = points[:, :, :3]
-    points_feature = points[:, :, 3:]
+    points_tail = points[:, :, 3:]
+    if self.rsv_enabled:
+      voxel_xyz = rsv_warp_xyz_torch(points_xyz, self.rsv_cfg)
+      voxel_xbound = self.rsv_xbound
+      voxel_ybound = self.rsv_ybound
+    else:
+      voxel_xyz = points_xyz
+      voxel_xbound = self.xbound
+      voxel_ybound = self.ybound
+
+    point_inputs = torch.cat([voxel_xyz, points_tail], dim=-1)
     voxels = points_to_voxels(
-      points_xyz, points_mask, self.xbound, self.ybound, self.zbound
+      voxel_xyz, points_mask, voxel_xbound, voxel_ybound, self.zbound
     )
     points_feature = torch.cat(
-      [points, # 5
+      [point_inputs, # 5
        torch.unsqueeze(voxels['voxel_point_count'], dim=-1), # 1
        voxels['local_points_xyz'], # 3
        voxels['point_centroids'], # 3
-       points_xyz - voxels['voxel_centers'], # 3
+       voxel_xyz - voxels['voxel_centers'], # 3
       ], dim=-1
     )
     points_feature = self.pn(points_feature, voxels['points_mask'])

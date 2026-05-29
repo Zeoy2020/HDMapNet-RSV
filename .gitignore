@@ -28,3 +28,21 @@ __pycache__/
 *.ply
 *.zip
 
+# local data
+.downloads/
+dataset/
+
+# local agent metadata
+.codegraph/
+
+# generated experiment outputs
+output/
+outputs/
+logs/
+runs/
+wandb/
+tensorboard/
+
+# checkpoints / model weights
+*.pt
+*.ckpt
